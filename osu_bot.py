@@ -2,20 +2,25 @@
 Osu! Bot G-Code Generator and Sender
 
 This script loads an osu! beatmap, converts its hit objects into a
-precisely timed G-code move plan, and sends it to a 3D printer.
-All "click" actions are output to the console as text.
+precisely timed G-code move plan, and sends it to a 3D printer
+in real-time while simulating keyboard clicks.
 
 Assumes:
 1. `parser.py` (containing OsuBeatmap class) is in the same directory.
-2. The target .osu file (e.g., 'Scatmap.osu') is in the same directory.
+2. The target .osu file (e.g., 'Scatman.osu') is in the same directory.
 3. The printer is homed and ready to accept G-code.
+4. `pynput` is installed: pip install pynput
+5. `colorama` is installed: pip install colorama
 """
 
 import serial
 import time
 import sys
 import math
-from parser import OsuBeatmap  # Make sure your parser file is named parser.py
+import logging
+from colorama import init, Fore, Style
+from parser import OsuBeatmap  # Ensure your parser file is named parser.py
+from pynput.keyboard import Controller, Key # <-- FIX 1: Import Key
 
 # --- CONFIGURATION CONSTANTS ---
 
@@ -25,6 +30,14 @@ BAUD_RATE = 115200
 
 # == Beatmap File ==
 BEATMAP_FILE = 'Flaklpya.osu'
+
+# == Keyboard Key ==
+# The key to press for clicks, sliders, and spinners.
+KEY_TO_PRESS = 'x'
+
+# == Start Delay ==
+# Delay in seconds after homing before the bot starts.
+START_DELAY_S = 5 # Reduced from 10 as per your file
 
 # == Printer Bed Mapping (in mm) ==
 PRINTER_X_MIN = 0.0
@@ -45,6 +58,27 @@ MAX_FEEDRATE = 12000.0  # 200 mm/s
 INITIAL_MOVE_FEEDRATE = 6000.0
 SLIDER_INTERPOLATION_STEPS = 10
 
+# --- Logger Setup ---
+logger = logging.getLogger('OsuBot')
+
+def setup_logging():
+    """Sets up a colored logger."""
+    init(autoreset=True)  # Initialize Colorama
+    logger.setLevel(logging.INFO)
+    
+    # Create console handler
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.INFO)
+    
+    # Create formatter
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    
+    # Add formatter to ch
+    ch.setFormatter(formatter)
+    
+    # Add ch to logger
+    if not logger.handlers:
+        logger.addHandler(ch)
 
 # --- PRINTER CONNECTION CLASS ---
 
@@ -60,18 +94,18 @@ class PrinterConnection:
         self.port = port
         self.baud = baud
         self.ser = None
-        print(f"Attempting to connect to printer at {port} at {baud} baud...")
+        logger.info(f"Attempting to connect to printer at {port} at {baud} baud...")
         try:
             self.ser = serial.Serial(port, baud, timeout=2)
-            print("Connected. Waiting for printer to initialize...")
+            logger.info("Connected. Waiting for printer to initialize...")
             time.sleep(2)  # Wait for bootloader
             self.ser.read_all()  # Clear any welcome messages
-            print("Printer connection established.")
+            logger.info("Printer connection established.")
         except serial.SerialException as e:
-            print(f"\n--- ERROR ---")
-            print(f"Failed to connect to printer on {port}.")
-            print(f"Details: {e}")
-            print("Please check your PRINTER_PORT, BAUD_RATE, and ensure no other software is connected.")
+            logger.error(f"\n--- ERROR ---")
+            logger.error(f"Failed to connect to printer on {port}.")
+            logger.error(f"Details: {e}")
+            logger.error("Please check your PRINTER_PORT, BAUD_RATE, and ensure no other software is connected.")
             raise
 
     def send(self, command: str):
@@ -79,10 +113,10 @@ class PrinterConnection:
         Sends a single G-code command and waits for 'ok'.
         """
         if not self.ser or not self.ser.is_open:
-            print("Error: Serial connection is not open.")
+            logger.error("Serial connection is not open.")
             return
 
-        print(f"Sending: {command}")
+        logger.info(f"Sending G-code: {Fore.CYAN}{command}")
         self.ser.write(command.encode('utf-8') + b'\n')
 
         response = ''
@@ -91,15 +125,15 @@ class PrinterConnection:
             if self.ser.in_waiting > 0:
                 response = self.ser.readline().decode('utf-8').strip()
                 if response:
-                    print(f"  Printer > {response}")
+                    logger.debug(f"  Printer > {response}")
             
             if "error" in response.lower():
-                print(f"!! Printer reported an error: {response}")
-                print("!! Aborting.")
+                logger.error(f"!! Printer reported an error: {response}")
+                logger.error("!! Aborting.")
                 raise Exception("Printer error")
 
             if time.time() - start_time > 10:
-                print("!! Timeout: No 'ok' received in 10 seconds.")
+                logger.error("!! Timeout: No 'ok' received in 10 seconds.")
                 raise Exception("Printer timeout")
 
     def close(self):
@@ -108,7 +142,7 @@ class PrinterConnection:
         """
         if self.ser and self.ser.is_open:
             self.ser.close()
-            print("Serial connection closed.")
+            logger.info("Serial connection closed.")
 
 
 # --- OSU! BOT CLASS ---
@@ -119,9 +153,10 @@ class OsuBot:
     """
     def __init__(self, beatmap: OsuBeatmap):
         self.beatmap = beatmap
-        self.action_plan = []  # Will store tuples of ('GCODE', cmd) or ('PRINT', msg)
+        self.action_plan = []  # Stores tuples of (ACTION_TYPE, value, obj_type)
         self.current_pos = {'x': 0.0, 'y': 0.0}
         self.last_time_ms = 0.0
+        self.keyboard = Controller()
 
     def _map_coords(self, osu_x: int, osu_y: int) -> tuple[float, float]:
         """
@@ -134,6 +169,13 @@ class OsuBot:
         printer_y = PRINTER_Y_MIN + (y_frac * (PRINTER_Y_MAX - PRINTER_Y_MIN))
 
         return (round(printer_x, 3), round(printer_y, 3))
+
+    def _add_action(self, action_type: str, value, obj_type_str: str = ""):
+        """
+        Adds a G-code or Keyboard action to the plan.
+        'value' can be a string (for Gcode) or a Key (for pynput).
+        """
+        self.action_plan.append((action_type, value, obj_type_str))
 
     def _add_move(self, x: float, y: float, time_delta_ms: float):
         """
@@ -151,18 +193,15 @@ class OsuBot:
         if time_delta_ms > 0:
             speed_mms = dist_xy / (time_delta_ms / 1000.0)
             feedrate = min(speed_mms * 60.0, MAX_FEEDRATE)
+        elif time_delta_ms <= 0:
+            # Time delta is zero or negative, move as fast as possible
+            feedrate = MAX_FEEDRATE
         
         # All moves are at the constant Z_HOVER_HEIGHT
         cmd = f"G1 X{x} Y{y} F{feedrate:.3f}"
-        self.action_plan.append(('GCODE', cmd))
+        self._add_action('GCODE', cmd)
         
         self.current_pos = {'x': x, 'y': y}
-
-    def _add_print_action(self, message: str):
-        """
-        Adds a print action to the plan.
-        """
-        self.action_plan.append(('PRINT', message))
 
     def _get_bezier_point(self, points: list[dict], t: float) -> dict:
         """
@@ -197,131 +236,200 @@ class OsuBot:
         y = (1 - segment_t) * p0['y'] + segment_t * p1['y']
         return {'x': x, 'y': y}
 
+    def _process_hit_object(self, obj):
+        """
+        Adds all the necessary actions for a single hit object
+        (clicks, presses, moves, releases) and updates last_time_ms.
+        """
+        obj_type = obj['type_name']
+        
+        if obj_type == 'Circle':
+            self._add_action('CLICK', KEY_TO_PRESS, 'Circle')
+            self.last_time_ms = obj['time'] # Click is instant
+
+        elif obj_type == 'Slider':
+            params = obj['slider_params']
+            slider_end_ms = params['end_time']
+            slider_duration_ms = slider_end_ms - obj['time']
+            repeats = params['repeats']
+            
+            # Avoid division by zero if repeats is 0 for some reason
+            if repeats == 0:
+                repeats = 1
+                
+            single_pass_duration_ms = slider_duration_ms / repeats
+            
+            # Press key to start slider
+            self._add_action('PRESS', KEY_TO_PRESS, 'Slider')
+            
+            obj_x_osu, obj_y_osu = obj['x'], obj['y']
+            all_nodes_osu = [{'x': obj_x_osu, 'y': obj_y_osu}] + params['curve_nodes']
+
+            # Generate moves for each slider pass
+            for i in range(repeats):
+                is_reverse = (i % 2 == 1)
+                
+                for step in range(1, SLIDER_INTERPOLATION_STEPS + 1):
+                    t = step / SLIDER_INTERPOLATION_STEPS
+                    if is_reverse:
+                        t = 1.0 - t
+                    
+                    if params['curve_type'] == 'B':
+                        p_osu = self._get_bezier_point(all_nodes_osu, t)
+                    else: # 'L' or 'P'
+                        p_osu = self._get_linear_point(all_nodes_osu, t)
+                    
+                    p_x, p_y = self._map_coords(p_osu['x'], p_osu['y'])
+                    
+                    time_per_step = single_pass_duration_ms / SLIDER_INTERPOLATION_STEPS
+                    self._add_move(p_x, p_y, time_per_step)
+
+            # Release key at end of slider
+            self._add_action('RELEASE', KEY_TO_PRESS, 'Slider')
+            self.last_time_ms = slider_end_ms
+
+        elif obj_type == 'Spinner':
+            spinner_end_ms = obj['end_time']
+            spinner_duration_ms = spinner_end_ms - obj['time']
+            
+            # Press key
+            self._add_action('PRESS', KEY_TO_PRESS, 'Spinner')
+            
+            # Add a G4 Dwell (wait) command for the duration
+            if spinner_duration_ms > 0:
+                self._add_action('GCODE', f"G4 P{spinner_duration_ms:.0f}")
+            
+            # Release key
+            self._add_action('RELEASE', KEY_TO_PRESS, 'Spinner')
+            
+            # Set time to the end of the spinner
+            self.last_time_ms = spinner_end_ms
+
     def generate_plan(self):
         """
         Generates the full action plan from the beatmap.
         """
-        print("Generating action plan...")
+        logger.info("Generating action plan...")
         hit_objects = self.beatmap.get_hit_objects()
+        if not hit_objects:
+            logger.warning("No hit objects found.")
+            return
 
-        self.action_plan.append(('GCODE', "G90"))  # Set to absolute positioning
-        self.current_pos = {'x': 0.0, 'y': 0.0} # Assume homed X, Y
+        self.current_pos = {'x': 0.0, 'y': 0.0} # Assume we start at (0,0) after homing
         
-        # Move to hover height
-        self.action_plan.append(('GCODE', f"G1 Z{Z_HOVER_HEIGHT} F{INITIAL_MOVE_FEEDRATE}"))
+        # --- Move to First Note ---
+        first_obj = hit_objects[0]
+        first_obj_x, first_obj_y = self._map_coords(first_obj['x'], first_obj['y'])
         
-        # Move to (0,0) at hover height
-        self.action_plan.append(('GCODE', f"G1 X{PRINTER_X_MIN} Y{PRINTER_Y_MIN} F{INITIAL_MOVE_FEEDRATE}"))
-        self.current_pos['x'] = PRINTER_X_MIN
-        self.current_pos['y'] = PRINTER_Y_MIN
+        # The first move's duration is the time of the first note.
+        time_to_first = first_obj['time']
+        logger.info(f"First move to ({first_obj_x}, {first_obj_y}) will take {time_to_first:.0f}ms.")
+        self._add_move(first_obj_x, first_obj_y, time_to_first)
+        
+        # Process the first object
+        self._process_hit_object(first_obj) # This will set self.last_time_ms
 
-        self.last_time_ms = 0.0
-
-        # --- Process all Hit Objects ---
-        for obj in hit_objects:
+        # --- Process Remaining Hit Objects ---
+        logger.info(f"Processing {len(hit_objects) - 1} remaining objects...")
+        for obj in hit_objects[1:]:
             obj_start_ms = obj['time']
-            obj_x_osu, obj_y_osu = obj['x'], obj['y']
-            obj_x, obj_y = self._map_coords(obj_x_osu, obj_y_osu)
-
-            # 1. Add the travel move to get to this object
+            obj_x, obj_y = self._map_coords(obj['x'], obj['y'])
+            
             travel_time_ms = obj_start_ms - self.last_time_ms
+            
+            if travel_time_ms < 0:
+                logger.warning(f"Negative travel time ({travel_time_ms:.0f}ms) at t={obj_start_ms}. Moving at max speed.")
+                travel_time_ms = 1.0 # Use 1ms to trigger max feedrate calculation
+                
             self._add_move(obj_x, obj_y, travel_time_ms)
-            
-            # 2. Perform the object's action
-            obj_type = obj['type_name']
-            
-            if obj_type == 'Circle':
-                self._add_print_action("PEN_DOWN")
-                self._add_print_action("PEN_UP")
-                self.last_time_ms = obj_start_ms # Tap time is negligible
-
-            elif obj_type == 'Slider':
-                params = obj['slider_params']
-                slider_end_ms = params['end_time']
-                slider_duration_ms = slider_end_ms - obj_start_ms
-                repeats = params['repeats']
-                single_pass_duration_ms = slider_duration_ms / repeats
-                
-                # "Press" down to start slider
-                self._add_print_action("PEN_DOWN")
-                
-                all_nodes_osu = [{'x': obj_x_osu, 'y': obj_y_osu}] + params['curve_nodes']
-
-                # Generate moves for each slider pass
-                for i in range(repeats):
-                    is_reverse = (i % 2 == 1)
-                    
-                    for step in range(1, SLIDER_INTERPOLATION_STEPS + 1):
-                        t = step / SLIDER_INTERPOLATION_STEPS
-                        if is_reverse:
-                            t = 1.0 - t
-                        
-                        if params['curve_type'] == 'B':
-                            p_osu = self._get_bezier_point(all_nodes_osu, t)
-                        else: # 'L'
-                            p_osu = self._get_linear_point(all_nodes_osu, t)
-                        
-                        p_x, p_y = self._map_coords(p_osu['x'], p_osu['y'])
-                        
-                        time_per_step = single_pass_duration_ms / SLIDER_INTERPOLATION_STEPS
-                        self._add_move(p_x, p_y, time_per_step)
-
-                # "Lift" up at end of slider
-                self._add_print_action("PEN_UP")
-                self.last_time_ms = slider_end_ms
-
-            elif obj_type == 'Spinner':
-                spinner_end_ms = obj['end_time']
-                # Tap in the center
-                self._add_print_action("PEN_DOWN")
-                self._add_print_action("PEN_UP")
-                # "Wait" by setting the last_time_ms to the end time
-                self.last_time_ms = spinner_end_ms
+            self._process_hit_object(obj)
 
         # --- Final move ---
-        self.action_plan.append(('GCODE', f"G1 X{PRINTER_X_MIN} Y{PRINTER_Y_MIN} F{INITIAL_MOVE_FEEDRATE}"))
-        print(f"Generated {len(self.action_plan)} actions.")
+        self._add_action('GCODE', f"G1 X{PRINTER_X_MIN} Y{PRINTER_Y_MIN} F{INITIAL_MOVE_FEEDRATE}")
+        logger.info(f"Generated {len(self.action_plan)} actions.")
 
     def run(self, printer: PrinterConnection):
         """
         Sends the generated action plan to the printer.
         """
         if not self.action_plan:
-            print("No action plan generated. Call generate_plan() first.")
+            logger.error("No action plan generated. Call generate_plan() first.")
             return
 
-        print("\n--- Osu! Bot Starting ---")
-        print(f"Total actions to send: {len(self.action_plan)}")
-        print("The printer will now home itself and move to the start.")
-        print("The beatmap will start playing immediately after.")
-        try:
-            input("Press Enter to begin sending... (Press Ctrl+C to abort) ")
-        except KeyboardInterrupt:
-            print("User cancelled.")
-            return
-
-        print("Sending plan... This will stream actions live.")
-        start_time = time.time()
+        logger.info(f"Total actions to send: {len(self.action_plan)}")
+        logger.warning(f"THIS SCRIPT WILL TAKE CONTROL OF YOUR KEYBOARD TO PRESS '{KEY_TO_PRESS}'.")
         
+        # --- FIX 2: Add grace period and remove input() ---
+        logger.info(f"{Fore.YELLOW}Script will HOME printer and start in {START_DELAY_S + 5}s.")
+        logger.info(f"{Fore.YELLOW}CLICK ON THE OSU! WINDOW NOW! You have 5 seconds...{Style.RESET_ALL}")
+        time.sleep(1)
+        logger.info("Grace period over. Homing printer...")
+
+        start_time = None  # <-- FIX 4: Initialize start_time to None
         try:
-            for i, (action_type, value) in enumerate(self.action_plan):
+            logger.info("Setting absolute positioning... (G90)")
+            printer.send("G90")
+            logger.info(f"Moving to hover height... (G1 Z{Z_HOVER_HEIGHT})")
+            printer.send(f"G1 Z{Z_HOVER_HEIGHT} F{INITIAL_MOVE_FEEDRATE}") # Uncommented this line
+            
+            # --- Countdown ---
+            logger.info(f"{Fore.GREEN}Homing complete. Starting in {START_DELAY_S}s. GET READY!{Style.RESET_ALL}")
+            for i in range(START_DELAY_S, 0, -1):
+                logger.info(f"{Fore.GREEN}{i}...{Style.RESET_ALL}")
+                time.sleep(1)
+            logger.info(f"{Fore.GREEN}GO!{Style.RESET_ALL}")
+
+            # --- FIX 3: Use Key.enter to start the song ---
+            self.keyboard.press(Key.enter)
+            self.keyboard.release(Key.enter)
+            time.sleep(2)  # Short delay to ensure osu! registers the start
+
+            # --- Run Action Plan ---
+            logger.info("Sending action plan...")
+            start_time = time.time() # <-- FIX 4: Assign start_time here
+
+            for i, (action_type, value, obj_type) in enumerate(self.action_plan):
+                
                 if action_type == 'GCODE':
                     printer.send(value)
-                elif action_type == 'PRINT':
-                    # Print the action to the console
-                    print(f"\n*** {value} ***\n")
+                
+                elif action_type == 'CLICK':
+                    logger.info(f"{Fore.GREEN}*** ACTION: CLICK {value} (Circle) ***{Style.RESET_ALL}")
+                    self.keyboard.press(value)
+                    time.sleep(0.01) # Short delay for reliability
+                    self.keyboard.release(value)
+                
+                elif action_type == 'PRESS':
+                    color = Fore.YELLOW if obj_type == 'Slider' else Fore.MAGENTA
+                    logger.info(f"{color}*** ACTION: PRESS {value} ({obj_type}) ***{Style.RESET_ALL}")
+                    self.keyboard.press(value)
+                
+                elif action_type == 'RELEASE':
+                    color = Fore.YELLOW if obj_type == 'Slider' else Fore.MAGENTA
+                    logger.info(f"{color}*** ACTION: RELEASE {value} ({obj_type}) ***{Style.RESET_ALL}")
+                    self.keyboard.release(value)
             
-            print("\n--- Beatmap action plan sent successfully! ---")
+            logger.info(f"{Fore.GREEN}--- Beatmap action plan sent successfully! ---{Style.RESET_ALL}")
             
         except Exception as e:
-            print(f"An error occurred during sending: {e}")
+            logger.error(f"An error occurred during sending: {e}")
         except KeyboardInterrupt:
-            print("\nUser aborted sending.")
+            logger.warning("\nUser aborted sending.")
         finally:
-            print(f"Total time: {time.time() - start_time:.2f} seconds")
+            # <-- FIX 4: Check if start_time was assigned before using it -->
+            if start_time:
+                logger.info(f"Total time: {time.time() - start_time:.2f} seconds")
+            
             # Go back to a safe position
+            logger.info("Moving to safe position and closing connection...")
             printer.send(f"G1 X{PRINTER_X_MIN} Y{PRINTER_Y_MIN} F{INITIAL_MOVE_FEEDRATE}")
             printer.close()
+            # Ensure all keys are released
+            self.keyboard.release(KEY_TO_PRESS)
+            try:
+                self.keyboard.release(Key.enter) # Just in case
+            except:
+                pass
 
 
 # --- Main Execution ---
@@ -330,15 +438,23 @@ def main():
     """
     Main function to load files, initialize classes, and run the bot.
     """
+    setup_logging()
     try:
-        print(f"Loading beatmap: {BEATMAP_FILE}")
+        logger.info(f"Loading beatmap: {BEATMAP_FILE}")
+        # This assumes OsuBeatmap is in a file named 'parser.py'
+        # If your parser file is 'osu_beatmap_parser.py',
+        # change the import at the top of this file.
         beatmap = OsuBeatmap(BEATMAP_FILE)
     except FileNotFoundError:
-        print(f"Error: Could not find beatmap file '{BEATMAP_FILE}'.")
-        print("Please make sure 'parser.py' and '{BEATMAP_FILE}' are in the same directory.")
+        logger.error(f"Error: Could not find beatmap file '{BEATMAP_FILE}'.")
+        logger.error(f"Please make sure 'parser.py' and '{BEATMAP_FILE}' are in the same directory.")
+        return
+    except NameError:
+        logger.error("Error: Could not find OsuBeatmap class.")
+        logger.error("Make sure your parser file is named 'parser.py' or update the import statement at the top of this script.")
         return
     except Exception as e:
-        print(f"An error occurred parsing the beatmap: {e}")
+        logger.error(f"An error occurred parsing the beatmap: {e}")
         return
 
     bot = OsuBot(beatmap)
@@ -348,10 +464,11 @@ def main():
         printer = PrinterConnection(PRINTER_PORT, BAUD_RATE)
         bot.run(printer)
     except Exception as e:
-        print(f"Failed to start bot: {e}")
+        logger.error(f"Failed to start bot: {e}")
         if 'printer' in locals() and locals()['printer'].ser:
             locals()['printer'].close()
     
 
 if __name__ == "__main__":
     main()
+
