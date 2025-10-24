@@ -20,7 +20,7 @@ import math
 import logging
 from colorama import init, Fore, Style
 from parser import OsuBeatmap  # Ensure your parser file is named parser.py
-from pynput.keyboard import Controller, Key # <-- FIX 1: Import Key
+from pynput.keyboard import Controller, Key
 
 # --- CONFIGURATION CONSTANTS ---
 
@@ -42,8 +42,8 @@ START_DELAY_S = 5 # Reduced from 10 as per your file
 # == Printer Bed Mapping (in mm) ==
 PRINTER_X_MIN = 0.0
 PRINTER_Y_MIN = 0.0
-PRINTER_X_MAX = 35.0
-PRINTER_Y_MAX = 22.0
+PRINTER_X_MAX = 37.0
+PRINTER_Y_MAX = 21.0
 
 # == Osu! Playfield Mapping ==
 OSU_X_MAX = 512.0
@@ -315,7 +315,11 @@ class OsuBot:
             logger.warning("No hit objects found.")
             return
 
-        self.current_pos = {'x': 0.0, 'y': 0.0} # Assume we start at (0,0) after homing
+        # --- Set initial position to center ---
+        center_x = (PRINTER_X_MIN + PRINTER_X_MAX) / 2.0
+        center_y = (PRINTER_Y_MIN + PRINTER_Y_MAX) / 2.0
+        self.current_pos = {'x': center_x, 'y': center_y}
+        logger.info(f"Setting initial bot position to center: ({center_x:.3f}, {center_y:.3f})")
         
         # --- Move to First Note ---
         first_obj = hit_objects[0]
@@ -323,7 +327,7 @@ class OsuBot:
         
         # The first move's duration is the time of the first note.
         time_to_first = first_obj['time']
-        logger.info(f"First move to ({first_obj_x}, {first_obj_y}) will take {time_to_first:.0f}ms.")
+        logger.info(f"First move (from center) to ({first_obj_x}, {first_obj_y}) will take {time_to_first:.0f}ms.")
         self._add_move(first_obj_x, first_obj_y, time_to_first)
         
         # Process the first object
@@ -344,7 +348,7 @@ class OsuBot:
             self._add_move(obj_x, obj_y, travel_time_ms)
             self._process_hit_object(obj)
 
-        # --- Final move ---
+        # --- Final move (back to 0,0) ---
         self._add_action('GCODE', f"G1 X{PRINTER_X_MIN} Y{PRINTER_Y_MIN} F{INITIAL_MOVE_FEEDRATE}")
         logger.info(f"Generated {len(self.action_plan)} actions.")
 
@@ -359,34 +363,39 @@ class OsuBot:
         logger.info(f"Total actions to send: {len(self.action_plan)}")
         logger.warning(f"THIS SCRIPT WILL TAKE CONTROL OF YOUR KEYBOARD TO PRESS '{KEY_TO_PRESS}'.")
         
-        # --- FIX 2: Add grace period and remove input() ---
         logger.info(f"{Fore.YELLOW}Script will HOME printer and start in {START_DELAY_S + 5}s.")
         logger.info(f"{Fore.YELLOW}CLICK ON THE OSU! WINDOW NOW! You have 5 seconds...{Style.RESET_ALL}")
-        time.sleep(1)
+        time.sleep(5) # Fixed grace period
         logger.info("Grace period over. Homing printer...")
 
-        start_time = None  # <-- FIX 4: Initialize start_time to None
+        start_time = None 
         try:
             logger.info("Setting absolute positioning... (G90)")
             printer.send("G90")
             logger.info(f"Moving to hover height... (G1 Z{Z_HOVER_HEIGHT})")
-            printer.send(f"G1 Z{Z_HOVER_HEIGHT} F{INITIAL_MOVE_FEEDRATE}") # Uncommented this line
+            printer.send(f"G1 Z{Z_HOVER_HEIGHT} F{INITIAL_MOVE_FEEDRATE}")
+            
+            # --- Move to center BEFORE countdown ---
+            center_x = (PRINTER_X_MIN + PRINTER_X_MAX) / 2.0
+            center_y = (PRINTER_Y_MIN + PRINTER_Y_MAX) / 2.0
+            logger.info(f"Moving to center ({center_x:.3f}, {center_y:.3f})...")
+            printer.send(f"G1 X{center_x:.3f} Y{center_y:.3f} F{INITIAL_MOVE_FEEDRATE}")
             
             # --- Countdown ---
-            logger.info(f"{Fore.GREEN}Homing complete. Starting in {START_DELAY_S}s. GET READY!{Style.RESET_ALL}")
+            logger.info(f"{Fore.GREEN}At center. Starting in {START_DELAY_S}s. GET READY!{Style.RESET_ALL}")
             for i in range(START_DELAY_S, 0, -1):
                 logger.info(f"{Fore.GREEN}{i}...{Style.RESET_ALL}")
                 time.sleep(1)
             logger.info(f"{Fore.GREEN}GO!{Style.RESET_ALL}")
 
-            # --- FIX 3: Use Key.enter to start the song ---
+            # --- Use Key.enter to start the song ---
             self.keyboard.press(Key.enter)
             self.keyboard.release(Key.enter)
-            time.sleep(2)  # Short delay to ensure osu! registers the start
+            time.sleep(3)  # Short delay to ensure osu! registers the start
 
             # --- Run Action Plan ---
             logger.info("Sending action plan...")
-            start_time = time.time() # <-- FIX 4: Assign start_time here
+            start_time = time.time()
 
             for i, (action_type, value, obj_type) in enumerate(self.action_plan):
                 
@@ -416,12 +425,11 @@ class OsuBot:
         except KeyboardInterrupt:
             logger.warning("\nUser aborted sending.")
         finally:
-            # <-- FIX 4: Check if start_time was assigned before using it -->
             if start_time:
                 logger.info(f"Total time: {time.time() - start_time:.2f} seconds")
             
-            # Go back to a safe position
-            logger.info("Moving to safe position and closing connection...")
+            # Go back to a safe position (0,0)
+            logger.info("Moving to safe position (0,0) and closing connection...")
             printer.send(f"G1 X{PRINTER_X_MIN} Y{PRINTER_Y_MIN} F{INITIAL_MOVE_FEEDRATE}")
             printer.close()
             # Ensure all keys are released
